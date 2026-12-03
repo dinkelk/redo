@@ -95,6 +95,16 @@ upToDate' cachedStamp key tempKey target = do
   let debugCheck = fromMaybe "" debugCheckFlag
   upToDate (not (null debugCheck)) cachedStamp key tempKey target
 
+-- What is left to do for a target once it has been looked at: nothing, in which case
+-- the exit code is already known, or a do file to run. Running a do file is kept apart
+-- because it is the only part worth handing to another process when building in parallel.
+data Plan = Done ExitCode | Run (IO ExitCode)
+
+-- Carry out a plan on this process:
+execute :: Plan -> IO ExitCode
+execute (Done exitCode) = return exitCode
+execute (Run action) = action
+
 -- Just run the do file for a 'redo' command:
 redo :: [Target] -> IO ExitCode
 redo = buildTargets redo'
@@ -102,9 +112,9 @@ redo = buildTargets redo'
           source <- isTargetSource key target
           currentStamp <- safeStampTarget target
           cachedStamp <- getStamp key
-          if source then targetSourceWarning target
-          else if isTargetModified cachedStamp currentStamp then targetModifiedWarning target
-          else maybe (noDoFileError target) (runDoFile key tempKey target currentStamp) =<< findDoFile target
+          if source then Done <$> targetSourceWarning target
+          else if isTargetModified cachedStamp currentStamp then Done <$> targetModifiedWarning target
+          else maybe (Done <$> noDoFileError target) (return . Run . runDoFile key tempKey target currentStamp) =<< findDoFile target
           where (key, tempKey) = getKeys target
 
 -- Only run the do file if the target is not up to date for 'redo-ifchange' command:
@@ -115,20 +125,19 @@ redoIfChange = buildTargets redoIfChange'
       source <- isTargetSource key target
       runFromDo <- isRunFromDoFile
       case (source, runFromDo) of
-        (True, False) -> targetSourceWarning target
+        (True, False) -> Done <$> targetSourceWarning target
         (True, True) -> do initializeSourceDatabase key target
-                           return ExitSuccess
+                           return $ Done ExitSuccess
         (False, _) -> do
           currentStamp <- safeStampTarget target
           cachedStamp <- getStamp key
-          if isTargetModified cachedStamp currentStamp then targetModifiedWarning target
+          if isTargetModified cachedStamp currentStamp then Done <$> targetModifiedWarning target
           else do
             -- Try to run redo if out of date, if it fails, print an error message:
             isUpToDate <- upToDate' cachedStamp key tempKey target
-            unless' isUpToDate (maybe (missingDo key target) (runDoFile key tempKey target currentStamp) =<< findDoFile target)
+            if isUpToDate then return $ Done ExitSuccess
+            else maybe (Done <$> missingDo key target) (return . Run . runDoFile key tempKey target currentStamp) =<< findDoFile target
       where (key, tempKey) = getKeys target
-    -- Custom unless which return ExitSuccess if the condition is met
-    unless' condition action = if condition then return ExitSuccess else action
     -- If a do file is not found then return an error message, unless the file exists,
     -- in which case it is a source file and does not need to be rebuilt
     missingDo key target = do exists <- doesTargetExist target
@@ -143,18 +152,17 @@ redoOutOfDate = buildTargets redoOutOfDate'
   where
     redoOutOfDate' target = do
       source <- isTargetSource key target
-      if source then return ExitSuccess
+      if source then return $ Done ExitSuccess
       else do
         currentStamp <- safeStampTarget target
         cachedStamp <- getStamp key
-        if isTargetModified cachedStamp currentStamp then targetModifiedWarning target
+        if isTargetModified cachedStamp currentStamp then Done <$> targetModifiedWarning target
         else do
-          -- Try to run redo if out of date, if it fails, print an error message:
+          -- Print the target if it is out of date:
           isUpToDate <- upToDate' cachedStamp key tempKey target
-          unless' isUpToDate (putStrBuffered (unTarget target) >> return ExitSuccess)
+          unless isUpToDate $ putStrBuffered (unTarget target)
+          return $ Done ExitSuccess
       where (key, tempKey) = getKeys target
-    -- Custom unless which return ExitSuccess if the condition is met
-    unless' condition action = if condition then return ExitSuccess else action
 
 -- Mark a target as done (built externally) with given dependencies.
 -- This registers the target as built without running its .do file,
@@ -231,8 +239,8 @@ redoDone target deps = do
 -- This function allows us to build all the targets that don't have
 -- lock contention first, buying us a little time before we wait to build
 -- the files under lock contention.
-buildTargets :: (Target -> IO ExitCode) -> [Target] -> IO ExitCode
-buildTargets buildFunc targets = do
+buildTargets :: (Target -> IO Plan) -> [Target] -> IO ExitCode
+buildTargets planFunc targets = do
   -- If there is no target, just return a good exit code
   case targets of
     [] -> return ExitSuccess
@@ -283,7 +291,10 @@ buildTargets buildFunc targets = do
                                  maybe (return ((absTarget , lckFileName), Right ExitSuccess)) (runBuild' absTarget)
                                    =<< tryLockFile lckFileName Exclusive
         runBuild' :: Target -> FileLock -> IO ((Target, FilePath), Either ProcessID ExitCode)
-        runBuild' absTarget lock = do processReturn <- runJob handle $ buildFunc absTarget
+        runBuild' absTarget lock = do plan <- planFunc absTarget
+                                      processReturn <- case plan of
+                                        Done exitCode -> return $ Right exitCode
+                                        Run action -> runJob handle action
                                       -- A do file running on another process can create or remove
                                       -- do files at any time from here on.
                                       when (isLeft processReturn) distrustDoFiles
@@ -320,7 +331,7 @@ buildTargets buildFunc targets = do
     -- Given a lock and a target, run the target on this thread and then unlock before returning the
     -- exit code.
     runBuildWithLock :: Target -> FileLock -> IO ExitCode
-    runBuildWithLock absTarget lock = do exitCode <- buildFunc absTarget
+    runBuildWithLock absTarget lock = do exitCode <- execute =<< planFunc absTarget
                                          unlockFile lock
                                          return exitCode
 
