@@ -508,7 +508,7 @@ isSource key = withDatabaseLock key func
 storePhonyTarget :: Key -> IO ()
 storePhonyTarget key = withDatabaseLock key func
   where func = do phonyTargetDir <- getPhonyTargetEntry key
-                  writeEntry phonyTargetDir (escapeFilePath ".")
+                  createDirectoryEntry phonyTargetDir
 
 -- Mark a target as errored in the database:
 markErrored :: Key -> IO ()
