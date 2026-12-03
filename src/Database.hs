@@ -8,14 +8,14 @@ module Database (clearRedoTempDirectory, initializeTargetDatabase, hasAlwaysDep,
                  getStdoutFile, getTempFile, markBuilt, isBuilt, markErrored, isErrored,
                  redoReset) where
 
-import Control.Exception (catch, SomeException(..))
-import Control.Monad (when)
+import Control.Exception (catch, SomeException(..), IOException)
+import Control.Monad (when, unless)
 import qualified Data.ByteString.Char8 as BS
 import Crypto.Hash (hashWith, MD5(..), Digest)
 import qualified Data.ByteArray
 import Data.Hex (hex)
 import Data.Bool (bool)
-import System.Directory (getAppUserDataDirectory, getTemporaryDirectory, doesDirectoryExist)
+import System.Directory (getAppUserDataDirectory, getTemporaryDirectory, doesDirectoryExist, listDirectory)
 import System.FileLock (SharedExclusive(..), withFileLock)
 import System.FilePath ((</>))
 import System.Exit (exitFailure)
@@ -389,12 +389,22 @@ initializeTargetDatabase key doFile = withDatabaseLock key func
 
 initializeSourceDatabase :: Key -> Target -> IO ()
 initializeSourceDatabase key target = withDatabaseLock key func
-  where func = do refreshDatabase key
-                  -- Write out the source file stamp:
-                  stamp <- stampTarget target
-                  storeStamp' key stamp
-                  -- Mark this target as source:
-                  markSource' key
+  where func = do stamp <- stampTarget target
+                  -- A source file is initialized every time something depends on it, and most
+                  -- of the time nothing about it has changed. Leave the database alone then.
+                  current <- isCurrentSource stamp
+                  unless current $ do
+                    refreshDatabase key
+                    -- Write out the source file stamp:
+                    storeStamp' key stamp
+                    -- Mark this target as source:
+                    markSource' key
+        -- Does the database already hold this target as a source, and nothing else, with this stamp?
+        isCurrentSource stamp = do
+          dbDir <- getDatabase key
+          entries <- catch (listDirectory dbDir) (\(_ :: IOException) -> return [])
+          if entries /= ["y"] then return False
+          else (== Just stamp) <$> getStamp' key
 
 -- Get the database directory for a target:
 doesDatabaseExist :: Key -> IO Bool
@@ -406,12 +416,15 @@ doesDatabaseExist key = withDatabaseLock key func
 ---------------------------------------------------------------------
 -- Get the cached timestamp for when a target was last built. Return '.'
 getStamp :: Key -> IO (Maybe Stamp)
-getStamp key = withDatabaseLock key func
-  where func = catch ( do
-                 stampDir <- getStampEntry key
-                 contents <- readEntry1 stampDir
-                 return $ Just $ Stamp $ fromRational (read contents :: Rational))
-               (\(_ :: SomeException) -> return Nothing)
+getStamp key = withDatabaseLock key (getStamp' key)
+
+-- Get the stamp, for when the database lock is already held:
+getStamp' :: Key -> IO (Maybe Stamp)
+getStamp' key = catch ( do
+                  stampDir <- getStampEntry key
+                  contents <- readEntry1 stampDir
+                  return $ Just $ Stamp $ fromRational (read contents :: Rational))
+                (\(_ :: SomeException) -> return Nothing)
 
 -- Get the stored if create dependencies for a target:
 getIfCreateDeps :: Key -> IO [Target]
