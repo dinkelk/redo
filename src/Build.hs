@@ -6,7 +6,7 @@ module Build(redo, redoIfChange, redoOutOfDate, redoDone, isRunFromDoFile, store
 -- System imports:
 import Control.Monad (when, unless)
 import Control.Exception (catch, SomeException(..), displayException, onException)
-import Data.Either (rights, lefts, isRight)
+import Data.Either (rights, lefts, isRight, isLeft)
 import Data.Map.Lazy (adjust, insert, fromList, toList)
 import Data.Maybe (isJust, isNothing, fromJust, fromMaybe)
 import Data.Bool (bool)
@@ -284,6 +284,9 @@ buildTargets buildFunc targets = do
                                    =<< tryLockFile lckFileName Exclusive
         runBuild' :: Target -> FileLock -> IO ((Target, FilePath), Either ProcessID ExitCode)
         runBuild' absTarget lock = do processReturn <- runJob handle $ buildFunc absTarget
+                                      -- A do file running on another process can create or remove
+                                      -- do files at any time from here on.
+                                      when (isLeft processReturn) distrustDoFiles
                                       unlockFile lock
                                       return ((Target "", ""), processReturn)
 
@@ -426,6 +429,8 @@ runDoFile key tempKey target currentTimeStamp doFile = do
   (_, _, _, processHandle) <- createProcess $ (shell cmd) {env = Just newEnv, cwd = Just redoPath}
   -- If we're interrupted while waiting, terminate the child process group
   exit <- waitForProcess processHandle `onException` cleanupChild processHandle
+  -- The do file may have created or removed other do files:
+  forgetDoFiles
   case exit of
     ExitSuccess -> do exitCode <- moveTempFiles tmp3 tmpStdout targetIsDirectory
                       -- If the target exists, then store the target stamp

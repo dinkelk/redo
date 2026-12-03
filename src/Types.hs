@@ -1,14 +1,18 @@
 {-# LANGUAGE ScopedTypeVariables, DerivingStrategies #-}
 
-module Types(stampTarget, safeStampTarget, doesTargetExist, doesDoFileExist, findDoFile, Stamp(..), DoFile(..), Target(..)) where
+module Types(stampTarget, safeStampTarget, doesTargetExist, doesDoFileExist, findDoFile, forgetDoFiles, distrustDoFiles,
+             Stamp(..), DoFile(..), Target(..)) where
 
 import Control.Exception (catch, SomeException(..))
 import Control.Monad (filterM)
 import Data.Bool (bool)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef, modifyIORef')
+import qualified Data.Map.Strict as Map
 import Data.Maybe (isNothing, listToMaybe)
 import System.Directory (doesFileExist, doesDirectoryExist)
 import System.FilePath (takeExtensions, dropExtension, dropExtensions, isDrive, splitFileName, (</>), takeDirectory, pathSeparator)
 import System.Posix.Files (getFileStatus, modificationTimeHiRes)
+import System.IO.Unsafe (unsafePerformIO)
 import Data.Time.Clock.POSIX (POSIXTime)
 
 import FilePathUtil
@@ -57,6 +61,23 @@ getTimeStamp target = do
 doesDoFileExist :: DoFile -> IO Bool
 doesDoFileExist doFile = doesFileExist $ unDoFile doFile
 
+-- The default do file found for targets with given extensions in a given directory. Targets
+-- that share a directory and extensions share the answer, and it takes a search up through
+-- every parent directory to find, so it is remembered while it can be trusted. Nothing if
+-- answers are not being remembered.
+{-# NOINLINE knownDoFiles #-}
+knownDoFiles :: IORef (Maybe (Map.Map (FilePath, String) (Maybe DoFile)))
+knownDoFiles = unsafePerformIO $ newIORef $ Just Map.empty
+
+-- Forget which do files exist. A do script that has just run may have created or removed some.
+forgetDoFiles :: IO ()
+forgetDoFiles = modifyIORef' knownDoFiles (fmap $ const Map.empty)
+
+-- Stop remembering which do files exist. Do scripts running in other processes at the same
+-- time may create or remove them at any moment.
+distrustDoFiles :: IO ()
+distrustDoFiles = writeIORef knownDoFiles Nothing
+
 -- Does a target exist on the file system?
 doesTargetExist :: Target -> IO Bool
 doesTargetExist target = (||) <$> doesFileExist filePath <*> doesDirectoryExist filePath
@@ -77,9 +98,16 @@ findDoFile absTarget = do
     defaultDoPath :: FilePath -> FilePath -> IO (Maybe DoFile)
     defaultDoPath absPath' name = do
       let absPath = if last absPath' == pathSeparator then takeDirectory absPath' else absPath'
-      doFile <- listToMaybe `fmap` filterM doesDoFileExist (candidates absPath name)
-      if isNothing doFile && not (isDrive absPath) then defaultDoPath (takeDirectory absPath) name
-      else return doFile
+      let search = (absPath, takeExtensions name)
+      known <- readIORef knownDoFiles
+      case Map.lookup search =<< known of
+        Just doFile -> return doFile
+        Nothing -> do
+          doFile' <- listToMaybe `fmap` filterM doesDoFileExist (candidates absPath name)
+          doFile <- if isNothing doFile' && not (isDrive absPath) then defaultDoPath (takeDirectory absPath) name
+                    else return doFile'
+          modifyIORef' knownDoFiles (fmap $ Map.insert search doFile)
+          return doFile
     -- List the possible default.do file candidates relative to the given path:
     candidates path name = map (DoFile . (path </>)) (defaults name)
     defaults name = map (++ ".do") (getDefaultDo $ "default" ++ takeExtensions name)
