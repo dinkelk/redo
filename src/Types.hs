@@ -58,19 +58,15 @@ getTimeStamp target = do
 -- Existance functions:
 ---------------------------------------------------------------------
 -- Does a do file exist on the file system?
--- Finding the do file for a target looks for the same default do files in the same
--- parent directories for every target, so the answers are remembered while they can
--- be trusted.
 doesDoFileExist :: DoFile -> IO Bool
-doesDoFileExist doFile = maybe (doesFileExist path) remembered =<< readIORef knownDoFiles
-  where path = unDoFile doFile
-        remembered known = maybe (remember =<< doesFileExist path) return $ Map.lookup path known
-        remember exists = do modifyIORef' knownDoFiles (fmap $ Map.insert path exists)
-                             return exists
+doesDoFileExist doFile = doesFileExist $ unDoFile doFile
 
--- Which do files are known to exist or not exist. Nothing if they are not being remembered.
+-- The default do file found for targets with given extensions in a given directory. Targets
+-- that share a directory and extensions share the answer, and it takes a search up through
+-- every parent directory to find, so it is remembered while it can be trusted. Nothing if
+-- answers are not being remembered.
 {-# NOINLINE knownDoFiles #-}
-knownDoFiles :: IORef (Maybe (Map.Map FilePath Bool))
+knownDoFiles :: IORef (Maybe (Map.Map (FilePath, String) (Maybe DoFile)))
 knownDoFiles = unsafePerformIO $ newIORef $ Just Map.empty
 
 -- Forget which do files exist. A do script that has just run may have created or removed some.
@@ -102,9 +98,16 @@ findDoFile absTarget = do
     defaultDoPath :: FilePath -> FilePath -> IO (Maybe DoFile)
     defaultDoPath absPath' name = do
       let absPath = if last absPath' == pathSeparator then takeDirectory absPath' else absPath'
-      doFile <- listToMaybe `fmap` filterM doesDoFileExist (candidates absPath name)
-      if isNothing doFile && not (isDrive absPath) then defaultDoPath (takeDirectory absPath) name
-      else return doFile
+      let search = (absPath, takeExtensions name)
+      known <- readIORef knownDoFiles
+      case Map.lookup search =<< known of
+        Just doFile -> return doFile
+        Nothing -> do
+          doFile' <- listToMaybe `fmap` filterM doesDoFileExist (candidates absPath name)
+          doFile <- if isNothing doFile' && not (isDrive absPath) then defaultDoPath (takeDirectory absPath) name
+                    else return doFile'
+          modifyIORef' knownDoFiles (fmap $ Map.insert search doFile)
+          return doFile
     -- List the possible default.do file candidates relative to the given path:
     candidates path name = map (DoFile . (path </>)) (defaults name)
     defaults name = map (++ ".do") (getDefaultDo $ "default" ++ takeExtensions name)
