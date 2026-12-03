@@ -1,12 +1,11 @@
 {-# LANGUAGE ScopedTypeVariables, DerivingStrategies #-}
 
-module Database (clearRedoTempDirectory, initializeTargetDatabase, hasAlwaysDep, getIfCreateDeps,
-                 getIfChangeDeps, storePhonyTarget, markClean, storeIfCreateDep, markDirty, storeStamp,
-                 doesDatabaseExist, storeIfChangeDep, storeAlwaysDep, getBuiltTargetPath, isDirty,
-                 initializeSourceDatabase, isClean, getDoFile, getStamp, isSource, getKey, getTempKey,
+module Database (clearRedoTempDirectory, initializeTargetDatabase, storePhonyTarget, markClean, storeIfCreateDep,
+                 markDirty, storeStamp, doesDatabaseExist, storeIfChangeDeps, storeAlwaysDep, getBuiltTargetPath,
+                 isDirty, initializeSourceDatabase, isClean, getDoFile, getStamp, getKey, getTempKey, getKeys,
                  TempKey(..), Key(..), initializeSession, getTargetLockFile, getJobServerPipe,
-                 getStdoutFile, getTempFile, markBuilt, isBuilt, markErrored, isErrored,
-                 redoReset) where
+                 getStdoutFile, getTempFile, markBuilt, isBuilt, markErrored, redoReset,
+                 TargetRecord(..), getTargetRecord, getTargetDependencies) where
 
 import Control.Exception (catch, bracket, SomeException(..), IOException)
 import Control.Monad (when, unless)
@@ -365,6 +364,11 @@ getKey target = Key $ keyPathify $ hashString target
 getTempKey :: Target -> TempKey
 getTempKey target = TempKey $ hashString target
 
+-- Get both keys for a target, hashing it only once:
+getKeys :: Target -> (Key, TempKey)
+getKeys target = (Key $ keyPathify hash, TempKey hash)
+  where hash = hashString target
+
 -- Conversion function from key to tempKey (unused, but left commented jic)
 -- tempKeyToKey :: TempKey -> Key
 -- tempKeyToKey tempKey = Key $ keyPathify $ tempKeyToFilePath tempKey
@@ -461,34 +465,40 @@ readRatio string = case break (== ' ') string of
         toInteger' :: String -> Integer
         toInteger' = foldl' (\total digit -> total * 10 + fromIntegral (ord digit - ord '0')) 0
 
--- Get the stored if create dependencies for a target:
-getIfCreateDeps :: Key -> IO [Target]
-getIfCreateDeps key = withDatabaseLock key func
-  where func = do ifCreateEntry <- getIfCreateEntry key
-                  getIfCreateDeps' ifCreateEntry
-                  where getIfCreateDeps' entry =
-                          catch (do
-                            targets <- readEntry entry
-                            return $ map convertToTarget targets)
-                          (\(_ :: SomeException) -> return [])
-                        convertToTarget = Target . unescapeFilePath
+-- What the database holds about a target, apart from its dependencies:
+data TargetRecord = TargetRecord {
+  recordErrored :: Bool,           -- the last build of the target failed
+  recordSource :: Bool,            -- the target is a source file
+  recordAlways :: Bool,            -- the target has an "always dirty" dependency
+  recordPhony :: Maybe Target,     -- the stand in for a target that produces no file
+  recordIfCreate :: Bool           -- the target has ifcreate dependencies
+}
 
--- Get the stored if change dependencies for a target:
-getIfChangeDeps :: Key -> IO [Target]
-getIfChangeDeps key = withDatabaseLock key func
-  where func = do ifChangeDir <- getIfChangeEntry key
-                  getIfChangeDeps' ifChangeDir
-                  where getIfChangeDeps' entry =
-                          catch (do
-                            targets <- readEntry entry
-                            return $ map convertToTarget targets)
-                          (\(_ :: SomeException) -> return [])
-                        convertToTarget = Target . unescapeFilePath
+-- Get the record for a target, or Nothing if there is no database for it. This reads
+-- everything with a single look at the database.
+getTargetRecord :: Key -> IO (Maybe TargetRecord)
+getTargetRecord key = withDatabaseLock key func
+  where func = do dbDir <- getDatabase key
+                  catch (Just . record dbDir <$> listDirectory dbDir) (\(_ :: IOException) -> return Nothing)
+        record dbDir entries = TargetRecord {
+          recordErrored = "e" `elem` entries,
+          recordSource = "y" `elem` entries,
+          recordAlways = "a" `elem` entries,
+          recordPhony = if "p" `elem` entries then Just (Target $ dbDir </> "p") else Nothing,
+          recordIfCreate = "c" `elem` entries }
 
--- Has the target been marked as errored in the database:
-isErrored :: Key -> IO Bool
-isErrored key = withDatabaseLock key func
-  where func = doesEntryExist =<< getErroredEntry key
+-- Get the do file a target was last built with, its ifcreate dependencies, and its
+-- ifchange dependencies, all at once:
+getTargetDependencies :: Key -> TargetRecord -> IO (Maybe DoFile, [Target], [Target])
+getTargetDependencies key record = withDatabaseLock key func
+  where func = do doFile <- (listToDoFile <$> (readEntry =<< getDoFileEntry key)) `orElse` Nothing
+                  ifCreateDeps <- if recordIfCreate record then readTargets =<< getIfCreateEntry key else return []
+                  ifChangeDeps <- readTargets =<< getIfChangeEntry key
+                  return (doFile, ifCreateDeps, ifChangeDeps)
+        listToDoFile [] = Nothing
+        listToDoFile (doFile:_) = Just $ DoFile $ unescapeFilePath doFile
+        readTargets entry = (map (Target . unescapeFilePath) <$> readEntry entry) `orElse` []
+        orElse action fallback = catch action (\(_ :: SomeException) -> return fallback)
 
 -- The marks in the cache are each an empty entry that is only ever created, so
 -- reading or writing one needs no lock.
@@ -525,8 +535,9 @@ getBuiltTargetPath key target = withDatabaseLock key func
 ---------------------------------------------------------------------
 -- Functions writing database entries:
 ---------------------------------------------------------------------
-storeIfChangeDep :: Key -> Target -> IO ()
-storeIfChangeDep key dep = withDatabaseLock key (storeIfChangeDep' key dep)
+-- Store many ifchange dependencies for a target at once:
+storeIfChangeDeps :: Key -> [Target] -> IO ()
+storeIfChangeDeps key deps = withDatabaseLock key (mapM_ (storeIfChangeDep' key) deps)
 
 -- Store the ifcreate dep only if the target doesn't exist right now
 storeIfCreateDep :: Key -> Target -> IO ()
@@ -541,16 +552,6 @@ storeIfCreateDep key dep = withDatabaseLock key (bool storeIfCreateDep'
 storeAlwaysDep :: Key -> IO ()
 storeAlwaysDep key = withDatabaseLock key func
   where func = createEntry =<< getAlwaysEntry key
-
--- Check to see if a target has an "always dirty" dependency:
-hasAlwaysDep :: Key -> IO Bool
-hasAlwaysDep key = withDatabaseLock key func
-  where func = doesEntryExist =<< getAlwaysEntry key
-
--- Check to see if a target is a source file:
-isSource :: Key -> IO Bool
-isSource key = withDatabaseLock key func
-  where func = doesEntryExist =<< getSourceEntry key
 
 -- Store a phony target for the given target in the database:
 storePhonyTarget :: Key -> IO ()
