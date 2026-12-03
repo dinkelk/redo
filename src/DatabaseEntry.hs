@@ -1,11 +1,13 @@
 {-# LANGUAGE DerivingStrategies, ScopedTypeVariables #-}
 module DatabaseEntry(Entry(..), doesEntryExist, removeEntry, createEntry, writeEntry, appendEntry, readEntry1, readEntry,
-                     createDirectoryEntry) where
+                     createDirectoryEntry, readRawEntry) where
 
-import Control.Exception (catch, SomeException(..))
+import Control.Exception (catch, bracket, SomeException(..))
+import qualified Data.ByteString.Char8 as BS
 import System.Directory (listDirectory)
 import System.FilePath ((</>), takeDirectory)
 import System.Posix.Files (fileExist, stdFileMode)
+import qualified System.Posix.Directory.ByteString as Raw
 import System.Posix.IO (openFd, closeFd, OpenMode(..), OpenFileFlags(..), defaultFileFlags)
 
 import FilePathUtil
@@ -79,3 +81,14 @@ readEntry1 entry = do
 readEntry :: Entry -> IO [String]
 readEntry entry = listDirectory entry'
   where entry' = entryToFilePath entry
+
+-- Read all of the values from an entry as the operating system holds them, without
+-- decoding them. This is much quicker when most of the values will only be compared.
+readRawEntry :: Entry -> IO [BS.ByteString]
+readRawEntry entry = do
+  directory <- encodeFilePath $ entryToFilePath entry
+  bracket (Raw.openDirStream directory) Raw.closeDirStream (readValues [])
+  where readValues values stream = do
+          value <- Raw.readDirStream stream
+          if BS.null value then return values
+          else readValues (if value == BS.pack "." || value == BS.pack ".." then values else value : values) stream

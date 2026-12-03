@@ -29,12 +29,24 @@ debug = flip trace
 -- is the one stored for the target when it was last built.
 -- Note: target must be the absolute canonicalized path to the target.
 upToDate :: Bool -> Maybe Stamp -> Key -> TempKey -> Target -> IO Bool
-upToDate = upToDate'' 0
+upToDate doDebug topLevelStamp key tempKey target = upToDate'' 0 doDebug topLevelStamp key tempKey target =<< storedTarget target
 
--- Up to date function when the level is already known:
-upToDate' :: Int -> Bool -> Maybe Stamp -> Target -> IO Bool
-upToDate' level doDebug topLevelStamp target = upToDate'' level doDebug topLevelStamp key tempKey target
-  where (key, tempKey) = getKeys target
+-- Up to date function for a dependency, which is known the way it is stored in the database.
+-- Most dependencies have been checked before, and for those the stored name is all it takes.
+upToDate' :: Int -> Bool -> Maybe Stamp -> StoredTarget -> IO Bool
+upToDate' level doDebug topLevelStamp stored = do
+  verdict <- (Map.lookup stored =<<) <$> readIORef verdicts
+  case verdict of
+    Just verdict' | not doDebug -> return $ judge topLevelStamp verdict'
+    _ -> do target <- unstoredTarget stored
+            let (key, tempKey) = getKeys target
+            upToDate'' level doDebug topLevelStamp key tempKey target stored
+
+-- Is a target with this verdict up to date, for a top level target with the given stamp?
+-- Only whether the target was modified depends on the top level target.
+judge :: Maybe Stamp -> Verdict -> Bool
+judge _ Dirty = False
+judge topLevelStamp (Clean targetStamp) = targetStamp <= topLevelStamp
 
 -- What this process has already found out about a target. A clean target carries the
 -- stamp of the path that stands for it on disk, which is the target or its phony target.
@@ -45,7 +57,7 @@ data Verdict = Clean (Maybe Stamp) | Dirty
 -- time. A verdict can only be trusted while nothing is being built, so they are forgotten
 -- whenever this process runs a do file. Nothing if verdicts are not being remembered.
 {-# NOINLINE verdicts #-}
-verdicts :: IORef (Maybe (Map.Map FilePath Verdict))
+verdicts :: IORef (Maybe (Map.Map StoredTarget Verdict))
 verdicts = unsafePerformIO $ newIORef $ Just Map.empty
 
 -- Forget everything remembered about targets and do files. A do file that has just run may
@@ -63,10 +75,10 @@ distrustChecks = do
   distrustDoFiles
 
 -- Up to date function when the level and target keys are already known:
-upToDate'' :: Int -> Bool -> Maybe Stamp -> Key -> TempKey -> Target -> IO Bool
-upToDate'' level doDebug topLevelStamp key tempKey target = do
+upToDate'' :: Int -> Bool -> Maybe Stamp -> Key -> TempKey -> Target -> StoredTarget -> IO Bool
+upToDate'' level doDebug topLevelStamp key tempKey target stored = do
   return () `debug'` "=checking"
-  verdict <- (Map.lookup (tempKeyToFilePath tempKey) =<<) <$> readIORef verdicts
+  verdict <- (Map.lookup stored =<<) <$> readIORef verdicts
   case verdict of
     -- This process has checked the target before, and has not built anything since. Only
     -- whether the target was modified depends on the top level target.
@@ -117,7 +129,7 @@ upToDate'' level doDebug topLevelStamp key tempKey target = do
     debug' status string = if doDebug then debugUpToDate level target status string else status
     -- Remember the verdict for this target for the rest of this process:
     remember :: Verdict -> IO ()
-    remember verdict' = modifyIORef' verdicts $ fmap $ Map.insert (tempKeyToFilePath tempKey) verdict'
+    remember verdict' = modifyIORef' verdicts $ fmap $ Map.insert stored verdict'
     -- If we have built this target already this session, and the level of recursion is 0 we
     -- know we are trying to rebuild this target but it has already built so it is up to date.
     -- If the level of recursion is greater than zero we know that this target is a newly
@@ -170,7 +182,7 @@ upToDate''' level doDebug topLevelStamp target key record =
 -- Are a target's redo-create or redo-always or redo-ifchange dependencies up to date?
 -- If so return, true, otherwise return false. Note that this function recurses on a target's
 -- dependencies to make sure the dependencies are up to date.
-depsUpToDate :: Int -> Target -> TargetRecord -> [Target] -> [Target] -> Bool -> Maybe Stamp -> IO Bool
+depsUpToDate :: Int -> Target -> TargetRecord -> [Target] -> [StoredTarget] -> Bool -> Maybe Stamp -> IO Bool
 depsUpToDate level target record ifCreateDeps ifChangeDeps doDebug topLevelStamp =
   -- redo-always - if an always dependency exists, we need to return False immediately
   if recordAlways record then return False `debug'` "-dep always"

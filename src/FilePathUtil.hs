@@ -2,9 +2,13 @@
 {-# LANGUAGE CPP #-}
 
 module FilePathUtil(makeRelative', canonicalizePath', safeRemoveDirectoryRecursive, safeCreateDirectoryRecursive,
-                    removeDotDirs, escapeFilePath, unescapeFilePath, pathify, unpathify) where
+                    removeDotDirs, escapeFilePath, unescapeFilePath, pathify, unpathify,
+                    encodeFilePath, decodeFilePath) where
 
 import Control.Exception (catch, SomeException(..))
+import qualified Data.ByteString as BS
+import GHC.Foreign (withCStringLen, peekCStringLen)
+import GHC.IO.Encoding (getFileSystemEncoding)
 import System.FilePath (joinPath, splitDirectories, (</>), isPathSeparator, pathSeparator)
 import System.Directory (makeAbsolute, removeDirectoryRecursive, createDirectoryIfMissing)
 
@@ -38,6 +42,18 @@ unescapeFilePath string = first : unescapeFilePath rest
                              (y:ys) | y == seperator_replacement_escape -> (seperator_replacement, ys)
                              _ -> (pathSeparator, xs)
                       else (x, xs)
+
+-- The bytes that the operating system knows a file path by:
+encodeFilePath :: FilePath -> IO BS.ByteString
+encodeFilePath path = do
+  encoding <- getFileSystemEncoding
+  withCStringLen encoding path BS.packCStringLen
+
+-- Reverses encodeFilePath
+decodeFilePath :: BS.ByteString -> IO FilePath
+decodeFilePath bytes = do
+  encoding <- getFileSystemEncoding
+  BS.useAsCStringLen bytes (peekCStringLen encoding)
 
 -- Removes ".." and "." directories when possible:
 removeDotDirs :: FilePath -> FilePath
