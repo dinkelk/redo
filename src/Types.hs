@@ -1,14 +1,18 @@
 {-# LANGUAGE ScopedTypeVariables, DerivingStrategies #-}
 
-module Types(stampTarget, safeStampTarget, doesTargetExist, doesDoFileExist, findDoFile, Stamp(..), DoFile(..), Target(..)) where
+module Types(stampTarget, safeStampTarget, doesTargetExist, doesDoFileExist, findDoFile, forgetDoFiles, distrustDoFiles,
+             Stamp(..), DoFile(..), Target(..)) where
 
 import Control.Exception (catch, SomeException(..))
 import Control.Monad (filterM)
 import Data.Bool (bool)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef, modifyIORef')
+import qualified Data.Map.Strict as Map
 import Data.Maybe (isNothing, listToMaybe)
 import System.Directory (doesFileExist, doesDirectoryExist)
 import System.FilePath (takeExtensions, dropExtension, dropExtensions, isDrive, splitFileName, (</>), takeDirectory, pathSeparator)
 import System.Posix.Files (getFileStatus, modificationTimeHiRes)
+import System.IO.Unsafe (unsafePerformIO)
 import Data.Time.Clock.POSIX (POSIXTime)
 
 import FilePathUtil
@@ -54,8 +58,29 @@ getTimeStamp target = do
 -- Existance functions:
 ---------------------------------------------------------------------
 -- Does a do file exist on the file system?
+-- Finding the do file for a target looks for the same default do files in the same
+-- parent directories for every target, so the answers are remembered while they can
+-- be trusted.
 doesDoFileExist :: DoFile -> IO Bool
-doesDoFileExist doFile = doesFileExist $ unDoFile doFile
+doesDoFileExist doFile = maybe (doesFileExist path) remembered =<< readIORef knownDoFiles
+  where path = unDoFile doFile
+        remembered known = maybe (remember =<< doesFileExist path) return $ Map.lookup path known
+        remember exists = do modifyIORef' knownDoFiles (fmap $ Map.insert path exists)
+                             return exists
+
+-- Which do files are known to exist or not exist. Nothing if they are not being remembered.
+{-# NOINLINE knownDoFiles #-}
+knownDoFiles :: IORef (Maybe (Map.Map FilePath Bool))
+knownDoFiles = unsafePerformIO $ newIORef $ Just Map.empty
+
+-- Forget which do files exist. A do script that has just run may have created or removed some.
+forgetDoFiles :: IO ()
+forgetDoFiles = modifyIORef' knownDoFiles (fmap $ const Map.empty)
+
+-- Stop remembering which do files exist. Do scripts running in other processes at the same
+-- time may create or remove them at any moment.
+distrustDoFiles :: IO ()
+distrustDoFiles = writeIORef knownDoFiles Nothing
 
 -- Does a target exist on the file system?
 doesTargetExist :: Target -> IO Bool

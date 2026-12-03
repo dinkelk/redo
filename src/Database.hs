@@ -1,29 +1,32 @@
 {-# LANGUAGE ScopedTypeVariables, DerivingStrategies #-}
 
-module Database (clearRedoTempDirectory, initializeTargetDatabase, hasAlwaysDep, getIfCreateDeps,
-                 getIfChangeDeps, storePhonyTarget, markClean, storeIfCreateDep, markDirty, storeStamp,
-                 doesDatabaseExist, storeIfChangeDep, storeAlwaysDep, getBuiltTargetPath, isDirty,
-                 initializeSourceDatabase, isClean, getDoFile, getStamp, isSource, getKey, getTempKey,
+module Database (clearRedoTempDirectory, initializeTargetDatabase, storePhonyTarget, markClean, storeIfCreateDep,
+                 markDirty, storeStamp, doesDatabaseExist, storeIfChangeDeps, storeAlwaysDep, getBuiltTargetPath,
+                 isDirty, initializeSourceDatabase, isClean, getDoFile, getStamp, getKey, getTempKey, getKeys,
                  TempKey(..), Key(..), initializeSession, getTargetLockFile, getJobServerPipe,
-                 getStdoutFile, getTempFile, markBuilt, isBuilt, markErrored, isErrored,
-                 redoReset) where
+                 getStdoutFile, getTempFile, markBuilt, isBuilt, markErrored, redoReset,
+                 TargetRecord(..), getTargetRecord, getTargetDependencies) where
 
-import Control.Exception (catch, SomeException(..), IOException)
+import Control.Exception (catch, bracket, SomeException(..), IOException)
 import Control.Monad (when, unless)
 import qualified Data.ByteString.Char8 as BS
 import Crypto.Hash (hashWith, MD5(..), Digest)
 import qualified Data.ByteArray
 import Data.Hex (hex)
 import Data.Bool (bool)
+import Data.Char (isDigit, ord)
+import Data.List (foldl')
+import Data.Ratio ((%))
 import System.Directory (getAppUserDataDirectory, getTemporaryDirectory, doesDirectoryExist, listDirectory)
-import System.FileLock (SharedExclusive(..), withFileLock)
-import System.FilePath ((</>))
+import System.FileLock (SharedExclusive(..), lockFile, unlockFile)
+import System.FilePath ((</>), takeDirectory)
 import System.Exit (exitFailure)
 import System.Environment (getEnv, setEnv, lookupEnv)
 import System.Posix.User (getEffectiveUserID)
 import System.Random (randomRIO)
 import System.Process (callProcess)
 import System.IO (hFlush, stdout)
+import System.IO.Unsafe (unsafePerformIO)
 
 import DatabaseEntry
 import PrettyPrint
@@ -39,9 +42,16 @@ newtype TempKey = TempKey { tempKeyToFilePath :: FilePath } deriving stock (Show
 ---------------------------------------------------------------------
 -- Root database directory getters:
 ---------------------------------------------------------------------
+-- None of these directories change while redo runs, and they are needed for every
+-- database access, so each one is worked out only once.
+--
 -- Directory for storing and fetching data on dependencies of redo targets.
 redoMetaDirectory :: IO FilePath
-redoMetaDirectory = getAppUserDataDirectory "redo"
+redoMetaDirectory = return theMetaDirectory
+
+{-# NOINLINE theMetaDirectory #-}
+theMetaDirectory :: FilePath
+theMetaDirectory = unsafePerformIO $ getAppUserDataDirectory "redo"
 
 getUsername :: IO String
 getUsername = do
@@ -58,65 +68,84 @@ getUsername = do
           show <$> getEffectiveUserID
 
 -- Directory for storing temporary data:
+-- Note: this must not be used before the session has been initialized.
 redoTempDirectory :: IO FilePath
-redoTempDirectory = do base <- getTemporaryDirectory
-                       session <- getEnv "REDO_SESSION"
-                       user <- getUsername
-                       return $ base </> "redo-" ++ user </> session
+redoTempDirectory = return theTempDirectory
+
+{-# NOINLINE theTempDirectory #-}
+theTempDirectory :: FilePath
+theTempDirectory = unsafePerformIO $ do
+  base <- getTemporaryDirectory
+  session <- getEnv "REDO_SESSION"
+  user <- getUsername
+  return $ base </> "redo-" ++ user </> session
 
 -- Directory for storing dependency database entries for redo targets and sources
 redoDatabaseDirectory :: IO FilePath
-redoDatabaseDirectory = do
-  root <- redoMetaDirectory
-  return $ root </> "database"
+redoDatabaseDirectory = return theDatabaseDirectory
+
+{-# NOINLINE theDatabaseDirectory #-}
+theDatabaseDirectory :: FilePath
+theDatabaseDirectory = theMetaDirectory </> "database"
 
 -- Directory for storing stamps of redo targets and sources. We need this to
 -- persist failed builds, which is why it is not integrated into the database
 -- directory. The database directory is reset at the beginning of a rebuild
 -- for a target.
 redoStampDirectory :: IO FilePath
-redoStampDirectory = do
-  root <- redoMetaDirectory
-  return $ root </> "stamps"
+redoStampDirectory = return theStampDirectory
+
+{-# NOINLINE theStampDirectory #-}
+theStampDirectory :: FilePath
+theStampDirectory = theMetaDirectory </> "stamps"
 
 -- Directory for storing single redo session cached information. This speeds up
 -- the upToDate function
 redoCacheDirectory :: IO FilePath
-redoCacheDirectory = do
-  root <- redoTempDirectory
-  return $ root </> "cache"
+redoCacheDirectory = return theCacheDirectory
+
+{-# NOINLINE theCacheDirectory #-}
+theCacheDirectory :: FilePath
+theCacheDirectory = theTempDirectory </> "cache"
+
+-- The directory holding all lock files:
+lockFileDirectory :: FilePath -> IO FilePath
+lockFileDirectory name = do
+  user <- getUsername
+  base <- getTemporaryDirectory
+  return $ base </> "redo-" ++ user ++ "-locks" </> name
 
 -- Directory for storing target file locks to synchronize parallel builds of targets.
 -- Uses a global directory so locks work across separate redo sessions.
 redoTargetLockFileDirectory :: IO FilePath
-redoTargetLockFileDirectory = do
-  user <- getUsername
-  base <- getTemporaryDirectory
-  let dir = base </> "redo-" ++ user ++ "-locks" </> "targets"
+redoTargetLockFileDirectory = return theTargetLockFileDirectory
+
+{-# NOINLINE theTargetLockFileDirectory #-}
+theTargetLockFileDirectory :: FilePath
+theTargetLockFileDirectory = unsafePerformIO $ do
+  dir <- lockFileDirectory "targets"
   safeCreateDirectoryRecursive dir
   return dir
 
 -- Directory for storing database file locks to synchronize parallel database access.
 -- Uses a global directory so locks work across separate redo sessions.
 redoDatabaseLockFileDirectory :: IO FilePath
-redoDatabaseLockFileDirectory = do
-  user <- getUsername
-  base <- getTemporaryDirectory
-  let dir = base </> "redo-" ++ user ++ "-locks" </> "db"
+redoDatabaseLockFileDirectory = return theDatabaseLockFileDirectory
+
+{-# NOINLINE theDatabaseLockFileDirectory #-}
+theDatabaseLockFileDirectory :: FilePath
+theDatabaseLockFileDirectory = unsafePerformIO $ do
+  dir <- lockFileDirectory "db"
   safeCreateDirectoryRecursive dir
   return dir
 
 -- Directory for storing temporary target files to automically building redo files
 redoTempTargetDirectory :: IO FilePath
-redoTempTargetDirectory = do
-  root <- redoTempDirectory
-  return $ root </> "temp"
+redoTempTargetDirectory = return $ theTempDirectory </> "temp"
 
 -- Directory for storing temporary target files to automically building redo files
 redoStdoutTargetDirectory :: IO FilePath
-redoStdoutTargetDirectory = do
-  root <- redoTempDirectory
-  return $ root </> "stdout"
+redoStdoutTargetDirectory = return $ theTempDirectory </> "stdout"
 
 ---------------------------------------------------------------------
 -- Functions for getting database directories for a target:
@@ -237,11 +266,6 @@ getDatabaseLockFile key = do
   return $ lockFileDir ++ "l"
   where tempKey = keyToTempKey key
 
-getDatabaseLockFile' :: TempKey -> IO FilePath
-getDatabaseLockFile' tempKey = do
-  lockFileDir <- getDatabaseLockFileBase tempKey
-  return $ lockFileDir ++ "l"
-
 -- Get temporary target file for a particular target:
 getTempFile :: Target -> IO FilePath
 getTempFile target = do
@@ -311,14 +335,13 @@ markSource' key = createEntry =<< getSourceEntry key
 withDatabaseLock :: Key -> IO a -> IO a
 withDatabaseLock key action = do
   dbLockFile <- getDatabaseLockFile key
-  withFileLock dbLockFile Exclusive f
-  where f _ = action
-
-withDatabaseLock' :: TempKey -> IO a -> IO a
-withDatabaseLock' tempKey action = do
-  dbLockFile <- getDatabaseLockFile' tempKey
-  withFileLock dbLockFile Exclusive f
-  where f _ = action
+  bracket (lock dbLockFile) unlockFile (const action)
+  where
+    -- The directory for lock files is only created once, so if it has been removed
+    -- since then, put it back and try again.
+    lock file = catch (lockFile file Exclusive) (\(_ :: IOException) -> do
+      safeCreateDirectoryRecursive $ takeDirectory file
+      lockFile file Exclusive)
 
 ---------------------------------------------------------------------
 -- Public functions getting keys for targets:
@@ -340,6 +363,11 @@ getKey target = Key $ keyPathify $ hashString target
 -- need to make so many directories
 getTempKey :: Target -> TempKey
 getTempKey target = TempKey $ hashString target
+
+-- Get both keys for a target, hashing it only once:
+getKeys :: Target -> (Key, TempKey)
+getKeys target = (Key $ keyPathify hash, TempKey hash)
+  where hash = hashString target
 
 -- Conversion function from key to tempKey (unused, but left commented jic)
 -- tempKeyToKey :: TempKey -> Key
@@ -423,52 +451,69 @@ getStamp' :: Key -> IO (Maybe Stamp)
 getStamp' key = catch ( do
                   stampDir <- getStampEntry key
                   contents <- readEntry1 stampDir
-                  return $ Just $ Stamp $ fromRational (read contents :: Rational))
+                  return $ Just $ Stamp $ fromRational $ readRatio contents)
                 (\(_ :: SomeException) -> return Nothing)
 
--- Get the stored if create dependencies for a target:
-getIfCreateDeps :: Key -> IO [Target]
-getIfCreateDeps key = withDatabaseLock key func
-  where func = do ifCreateEntry <- getIfCreateEntry key
-                  getIfCreateDeps' ifCreateEntry
-                  where getIfCreateDeps' entry =
-                          catch (do
-                            targets <- readEntry entry
-                            return $ map convertToTarget targets)
-                          (\(_ :: SomeException) -> return [])
-                        convertToTarget = Target . unescapeFilePath
+-- Read a rational number as written by show. Stamps are almost always of the form
+-- "digits % digits", which is read directly because the general read is slow.
+readRatio :: String -> Rational
+readRatio string = case break (== ' ') string of
+  (numerator, ' ':'%':' ':denominator) | isNumber numerator && isNumber denominator && toInteger' denominator /= 0
+    -> toInteger' numerator % toInteger' denominator
+  _ -> read string
+  where isNumber digits = not (null digits) && all isDigit digits
+        toInteger' :: String -> Integer
+        toInteger' = foldl' (\total digit -> total * 10 + fromIntegral (ord digit - ord '0')) 0
 
--- Get the stored if change dependencies for a target:
-getIfChangeDeps :: Key -> IO [Target]
-getIfChangeDeps key = withDatabaseLock key func
-  where func = do ifChangeDir <- getIfChangeEntry key
-                  getIfChangeDeps' ifChangeDir
-                  where getIfChangeDeps' entry =
-                          catch (do
-                            targets <- readEntry entry
-                            return $ map convertToTarget targets)
-                          (\(_ :: SomeException) -> return [])
-                        convertToTarget = Target . unescapeFilePath
+-- What the database holds about a target, apart from its dependencies:
+data TargetRecord = TargetRecord {
+  recordErrored :: Bool,           -- the last build of the target failed
+  recordSource :: Bool,            -- the target is a source file
+  recordAlways :: Bool,            -- the target has an "always dirty" dependency
+  recordPhony :: Maybe Target,     -- the stand in for a target that produces no file
+  recordIfCreate :: Bool           -- the target has ifcreate dependencies
+}
 
--- Has the target been marked as errored in the database:
-isErrored :: Key -> IO Bool
-isErrored key = withDatabaseLock key func
-  where func = doesEntryExist =<< getErroredEntry key
+-- Get the record for a target, or Nothing if there is no database for it. This reads
+-- everything with a single look at the database.
+getTargetRecord :: Key -> IO (Maybe TargetRecord)
+getTargetRecord key = withDatabaseLock key func
+  where func = do dbDir <- getDatabase key
+                  catch (Just . record dbDir <$> listDirectory dbDir) (\(_ :: IOException) -> return Nothing)
+        record dbDir entries = TargetRecord {
+          recordErrored = "e" `elem` entries,
+          recordSource = "y" `elem` entries,
+          recordAlways = "a" `elem` entries,
+          recordPhony = if "p" `elem` entries then Just (Target $ dbDir </> "p") else Nothing,
+          recordIfCreate = "c" `elem` entries }
 
--- Has the target been marked clean in the cache?:
+-- Get the do file a target was last built with, its ifcreate dependencies, and its
+-- ifchange dependencies, all at once:
+getTargetDependencies :: Key -> TargetRecord -> IO (Maybe DoFile, [Target], [Target])
+getTargetDependencies key record = withDatabaseLock key func
+  where func = do doFile <- (listToDoFile <$> (readEntry =<< getDoFileEntry key)) `orElse` Nothing
+                  ifCreateDeps <- if recordIfCreate record then readTargets =<< getIfCreateEntry key else return []
+                  ifChangeDeps <- readTargets =<< getIfChangeEntry key
+                  return (doFile, ifCreateDeps, ifChangeDeps)
+        listToDoFile [] = Nothing
+        listToDoFile (doFile:_) = Just $ DoFile $ unescapeFilePath doFile
+        readTargets entry = (map (Target . unescapeFilePath) <$> readEntry entry) `orElse` []
+        orElse action fallback = catch action (\(_ :: SomeException) -> return fallback)
+
+-- The marks in the cache are each an empty entry that is only ever created, so
+-- reading or writing one needs no lock.
+--
+-- Has the target been marked built in the cache?:
 isBuilt :: TempKey -> IO Bool
-isBuilt key = withDatabaseLock' key func
-  where func = doesEntryExist =<< getBuiltEntry key
+isBuilt key = doesEntryExist =<< getBuiltEntry key
 
 -- Has the target been marked clean in the cache?:
 isClean :: TempKey -> IO Bool
-isClean key = withDatabaseLock' key func
-  where func = doesEntryExist =<< getCleanEntry key
+isClean key = doesEntryExist =<< getCleanEntry key
 
 -- Has the target been marked dirty in the cache?:
 isDirty :: TempKey -> IO Bool
-isDirty key = withDatabaseLock' key func
-  where func = doesEntryExist =<< getDirtyEntry key
+isDirty key = doesEntryExist =<< getDirtyEntry key
 
 -- Retrieve the cached do file path stored in the database:
 getDoFile :: Key -> IO (Maybe DoFile)
@@ -490,8 +535,9 @@ getBuiltTargetPath key target = withDatabaseLock key func
 ---------------------------------------------------------------------
 -- Functions writing database entries:
 ---------------------------------------------------------------------
-storeIfChangeDep :: Key -> Target -> IO ()
-storeIfChangeDep key dep = withDatabaseLock key (storeIfChangeDep' key dep)
+-- Store many ifchange dependencies for a target at once:
+storeIfChangeDeps :: Key -> [Target] -> IO ()
+storeIfChangeDeps key deps = withDatabaseLock key (mapM_ (storeIfChangeDep' key) deps)
 
 -- Store the ifcreate dep only if the target doesn't exist right now
 storeIfCreateDep :: Key -> Target -> IO ()
@@ -507,16 +553,6 @@ storeAlwaysDep :: Key -> IO ()
 storeAlwaysDep key = withDatabaseLock key func
   where func = createEntry =<< getAlwaysEntry key
 
--- Check to see if a target has an "always dirty" dependency:
-hasAlwaysDep :: Key -> IO Bool
-hasAlwaysDep key = withDatabaseLock key func
-  where func = doesEntryExist =<< getAlwaysEntry key
-
--- Check to see if a target is a source file:
-isSource :: Key -> IO Bool
-isSource key = withDatabaseLock key func
-  where func = doesEntryExist =<< getSourceEntry key
-
 -- Store a phony target for the given target in the database:
 storePhonyTarget :: Key -> IO ()
 storePhonyTarget key = withDatabaseLock key func
@@ -530,18 +566,15 @@ markErrored key = withDatabaseLock key func
 
 -- Mark a target as built in the cache:
 markBuilt :: TempKey -> IO ()
-markBuilt key = withDatabaseLock' key func
-  where func = createEntry =<< getBuiltEntry key
+markBuilt key = createEntry =<< getBuiltEntry key
 
 -- Mark a target as clean in the cache:
 markClean :: TempKey -> IO ()
-markClean key = withDatabaseLock' key func
-  where func = createEntry =<< getCleanEntry key
+markClean key = createEntry =<< getCleanEntry key
 
 -- Mark a target as dirty in the cache:
 markDirty :: TempKey -> IO ()
-markDirty key = withDatabaseLock' key func
-  where func = createEntry =<< getDirtyEntry key
+markDirty key = createEntry =<< getDirtyEntry key
 
 -- Store a stamp for the target in the database:
 storeStamp :: Key -> Stamp -> IO ()

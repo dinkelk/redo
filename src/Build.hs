@@ -6,7 +6,7 @@ module Build(redo, redoIfChange, redoOutOfDate, redoDone, isRunFromDoFile, store
 -- System imports:
 import Control.Monad (when, unless)
 import Control.Exception (catch, SomeException(..), displayException, onException)
-import Data.Either (rights, lefts, isRight)
+import Data.Either (rights, lefts, isRight, isLeft)
 import Data.Map.Lazy (adjust, insert, fromList, toList)
 import Data.Maybe (isJust, isNothing, fromJust, fromMaybe)
 import Data.Bool (bool)
@@ -29,11 +29,11 @@ import FilePathUtil
 
 -- Store dependencies for redo-ifchange:
 storeIfChangeDependencies :: [Target] -> IO ()
-storeIfChangeDependencies = storeDependencies storeIfChangeDep
+storeIfChangeDependencies = storeDependencies storeIfChangeDeps
 
 -- Store dependencies for redo-ifcreate:
 storeIfCreateDependencies :: [Target] -> IO ()
-storeIfCreateDependencies = storeDependencies storeIfCreateDep
+storeIfCreateDependencies = storeDependencies (mapM_ . storeIfCreateDep)
 
 -- Store dependency for redo-always:
 storeAlwaysDependency :: IO ()
@@ -42,12 +42,12 @@ storeAlwaysDependency = do
   storeAlwaysDep key
 
 -- Store dependencies given a store action and a list of dependencies to store:
-storeDependencies :: (Key -> Target -> IO ()) -> [Target] -> IO ()
+storeDependencies :: (Key -> [Target] -> IO ()) -> [Target] -> IO ()
 storeDependencies storeAction dependencies = do
   key <- Key <$> getEnv "REDO_KEY"
   parentRedoPath <- getCurrentDirectory
   canonicalizedDeps <- mapM (canonicalize parentRedoPath) dependencies
-  mapM_ (storeAction key) canonicalizedDeps
+  storeAction key canonicalizedDeps
   where canonicalize path dep = do cpath <- canonicalizePath' $ path </> unTarget dep
                                    return $ Target cpath
 
@@ -62,15 +62,12 @@ isRunFromDoFile = do
 -- Checks if a target file is a buildable target, or if it is a source file
 isTargetSource :: Key -> Target -> IO Bool
 isTargetSource key target = bool (return False) isTargetSource' =<< doesTargetExist target
-  where isTargetSource' = do hasDB <- doesDatabaseExist key
-                             markedSource <- isSource key
-                             return $ not hasDB || markedSource
+  where isTargetSource' = maybe True recordSource <$> getTargetRecord key
 
--- Run do file if the target was not modified by the user first.
-isTargetModified :: Key -> Maybe Stamp -> IO Bool
-isTargetModified key currentStamp = do
-  cachedStamp <- getStamp key
-  return $ isJust currentStamp && cachedStamp /= currentStamp
+-- Was the target modified by the user since it was last built? This is told from the
+-- stamp stored for the target when it was built, and its stamp now.
+isTargetModified :: Maybe Stamp -> Maybe Stamp -> Bool
+isTargetModified cachedStamp currentStamp = isJust currentStamp && cachedStamp /= currentStamp
 
 -- Print warning for trying to build a source file:
 targetSourceWarning :: Target -> IO ExitCode
@@ -92,11 +89,21 @@ noDoFileError target = do putErrorStrLn $ "Error: No .do file found to build tar
 
 -- See if target is up to date. This handles passing the
 -- debug flag appropriately based on environment variable
-upToDate' :: Key -> TempKey -> Target -> IO Bool
-upToDate' key tempKey target = do
+upToDate' :: Maybe Stamp -> Key -> TempKey -> Target -> IO Bool
+upToDate' cachedStamp key tempKey target = do
   debugCheckFlag <- lookupEnv "REDO_CHECK"
   let debugCheck = fromMaybe "" debugCheckFlag
-  upToDate (not (null debugCheck)) key tempKey target
+  upToDate (not (null debugCheck)) cachedStamp key tempKey target
+
+-- What is left to do for a target once it has been looked at: nothing, in which case
+-- the exit code is already known, or a do file to run. Running a do file is kept apart
+-- because it is the only part worth handing to another process when building in parallel.
+data Plan = Done ExitCode | Run (IO ExitCode)
+
+-- Carry out a plan on this process:
+execute :: Plan -> IO ExitCode
+execute (Done exitCode) = return exitCode
+execute (Run action) = action
 
 -- Just run the do file for a 'redo' command:
 redo :: [Target] -> IO ExitCode
@@ -104,12 +111,11 @@ redo = buildTargets redo'
   where redo' target = do
           source <- isTargetSource key target
           currentStamp <- safeStampTarget target
-          modified <- isTargetModified key currentStamp
-          if source then targetSourceWarning target
-          else if modified then targetModifiedWarning target
-          else maybe (noDoFileError target) (runDoFile key tempKey target currentStamp) =<< findDoFile target
-          where key = getKey target
-                tempKey = getTempKey target
+          cachedStamp <- getStamp key
+          if source then Done <$> targetSourceWarning target
+          else if isTargetModified cachedStamp currentStamp then Done <$> targetModifiedWarning target
+          else maybe (Done <$> noDoFileError target) (return . Run . runDoFile key tempKey target currentStamp) =<< findDoFile target
+          where (key, tempKey) = getKeys target
 
 -- Only run the do file if the target is not up to date for 'redo-ifchange' command:
 redoIfChange :: [Target] -> IO ExitCode
@@ -119,21 +125,19 @@ redoIfChange = buildTargets redoIfChange'
       source <- isTargetSource key target
       runFromDo <- isRunFromDoFile
       case (source, runFromDo) of
-        (True, False) -> targetSourceWarning target
+        (True, False) -> Done <$> targetSourceWarning target
         (True, True) -> do initializeSourceDatabase key target
-                           return ExitSuccess
+                           return $ Done ExitSuccess
         (False, _) -> do
           currentStamp <- safeStampTarget target
-          modified <- isTargetModified key currentStamp
-          if modified then targetModifiedWarning target
+          cachedStamp <- getStamp key
+          if isTargetModified cachedStamp currentStamp then Done <$> targetModifiedWarning target
           else do
             -- Try to run redo if out of date, if it fails, print an error message:
-            isUpToDate <- upToDate' key tempKey target
-            unless' isUpToDate (maybe (missingDo key target) (runDoFile key tempKey target currentStamp) =<< findDoFile target)
-      where key = getKey target
-            tempKey = getTempKey target
-    -- Custom unless which return ExitSuccess if the condition is met
-    unless' condition action = if condition then return ExitSuccess else action
+            isUpToDate <- upToDate' cachedStamp key tempKey target
+            if isUpToDate then return $ Done ExitSuccess
+            else maybe (Done <$> missingDo key target) (return . Run . runDoFile key tempKey target currentStamp) =<< findDoFile target
+      where (key, tempKey) = getKeys target
     -- If a do file is not found then return an error message, unless the file exists,
     -- in which case it is a source file and does not need to be rebuilt
     missingDo key target = do exists <- doesTargetExist target
@@ -148,19 +152,17 @@ redoOutOfDate = buildTargets redoOutOfDate'
   where
     redoOutOfDate' target = do
       source <- isTargetSource key target
-      if source then return ExitSuccess
+      if source then return $ Done ExitSuccess
       else do
         currentStamp <- safeStampTarget target
-        modified <- isTargetModified key currentStamp
-        if modified then targetModifiedWarning target
+        cachedStamp <- getStamp key
+        if isTargetModified cachedStamp currentStamp then Done <$> targetModifiedWarning target
         else do
-          -- Try to run redo if out of date, if it fails, print an error message:
-          isUpToDate <- upToDate' key tempKey target
-          unless' isUpToDate (putStrBuffered (unTarget target) >> return ExitSuccess)
-      where key = getKey target
-            tempKey = getTempKey target
-    -- Custom unless which return ExitSuccess if the condition is met
-    unless' condition action = if condition then return ExitSuccess else action
+          -- Print the target if it is out of date:
+          isUpToDate <- upToDate' cachedStamp key tempKey target
+          unless isUpToDate $ putStrBuffered (unTarget target)
+          return $ Done ExitSuccess
+      where (key, tempKey) = getKeys target
 
 -- Mark a target as done (built externally) with given dependencies.
 -- This registers the target as built without running its .do file,
@@ -206,7 +208,7 @@ redoDone target deps = do
         -- Canonicalize and store all dependencies
         parentRedoPath <- getCurrentDirectory
         canonicalizedDeps <- mapM (canonicalize parentRedoPath) deps
-        mapM_ (storeIfChangeDep key) canonicalizedDeps
+        storeIfChangeDeps key canonicalizedDeps
         -- For each dep that is a source file (not a redo target), initialize
         -- its source database so redo recognizes it as a known source.
         mapM_ initializeSourceIfNeeded canonicalizedDeps
@@ -237,8 +239,8 @@ redoDone target deps = do
 -- This function allows us to build all the targets that don't have
 -- lock contention first, buying us a little time before we wait to build
 -- the files under lock contention.
-buildTargets :: (Target -> IO ExitCode) -> [Target] -> IO ExitCode
-buildTargets buildFunc targets = do
+buildTargets :: (Target -> IO Plan) -> [Target] -> IO ExitCode
+buildTargets planFunc targets = do
   -- If there is no target, just return a good exit code
   case targets of
     [] -> return ExitSuccess
@@ -289,7 +291,13 @@ buildTargets buildFunc targets = do
                                  maybe (return ((absTarget , lckFileName), Right ExitSuccess)) (runBuild' absTarget)
                                    =<< tryLockFile lckFileName Exclusive
         runBuild' :: Target -> FileLock -> IO ((Target, FilePath), Either ProcessID ExitCode)
-        runBuild' absTarget lock = do processReturn <- runJob handle $ buildFunc absTarget
+        runBuild' absTarget lock = do plan <- planFunc absTarget
+                                      processReturn <- case plan of
+                                        Done exitCode -> return $ Right exitCode
+                                        Run action -> runJob handle action
+                                      -- A do file running on another process can create or remove
+                                      -- do files at any time from here on.
+                                      when (isLeft processReturn) distrustDoFiles
                                       unlockFile lock
                                       return ((Target "", ""), processReturn)
 
@@ -323,7 +331,7 @@ buildTargets buildFunc targets = do
     -- Given a lock and a target, run the target on this thread and then unlock before returning the
     -- exit code.
     runBuildWithLock :: Target -> FileLock -> IO ExitCode
-    runBuildWithLock absTarget lock = do exitCode <- buildFunc absTarget
+    runBuildWithLock absTarget lock = do exitCode <- execute =<< planFunc absTarget
                                          unlockFile lock
                                          return exitCode
 
@@ -432,6 +440,8 @@ runDoFile key tempKey target currentTimeStamp doFile = do
   (_, _, _, processHandle) <- createProcess $ (shell cmd) {env = Just newEnv, cwd = Just redoPath}
   -- If we're interrupted while waiting, terminate the child process group
   exit <- waitForProcess processHandle `onException` cleanupChild processHandle
+  -- The do file may have created or removed other do files:
+  forgetDoFiles
   case exit of
     ExitSuccess -> do exitCode <- moveTempFiles tmp3 tmpStdout targetIsDirectory
                       -- If the target exists, then store the target stamp
