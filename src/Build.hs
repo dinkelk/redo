@@ -29,11 +29,11 @@ import FilePathUtil
 
 -- Store dependencies for redo-ifchange:
 storeIfChangeDependencies :: [Target] -> IO ()
-storeIfChangeDependencies = storeDependencies storeIfChangeDep
+storeIfChangeDependencies = storeDependencies storeIfChangeDeps
 
 -- Store dependencies for redo-ifcreate:
 storeIfCreateDependencies :: [Target] -> IO ()
-storeIfCreateDependencies = storeDependencies storeIfCreateDep
+storeIfCreateDependencies = storeDependencies (mapM_ . storeIfCreateDep)
 
 -- Store dependency for redo-always:
 storeAlwaysDependency :: IO ()
@@ -42,12 +42,12 @@ storeAlwaysDependency = do
   storeAlwaysDep key
 
 -- Store dependencies given a store action and a list of dependencies to store:
-storeDependencies :: (Key -> Target -> IO ()) -> [Target] -> IO ()
+storeDependencies :: (Key -> [Target] -> IO ()) -> [Target] -> IO ()
 storeDependencies storeAction dependencies = do
   key <- Key <$> getEnv "REDO_KEY"
   parentRedoPath <- getCurrentDirectory
   canonicalizedDeps <- mapM (canonicalize parentRedoPath) dependencies
-  mapM_ (storeAction key) canonicalizedDeps
+  storeAction key canonicalizedDeps
   where canonicalize path dep = do cpath <- canonicalizePath' $ path </> unTarget dep
                                    return $ Target cpath
 
@@ -62,15 +62,12 @@ isRunFromDoFile = do
 -- Checks if a target file is a buildable target, or if it is a source file
 isTargetSource :: Key -> Target -> IO Bool
 isTargetSource key target = bool (return False) isTargetSource' =<< doesTargetExist target
-  where isTargetSource' = do hasDB <- doesDatabaseExist key
-                             markedSource <- isSource key
-                             return $ not hasDB || markedSource
+  where isTargetSource' = maybe True recordSource <$> getTargetRecord key
 
--- Run do file if the target was not modified by the user first.
-isTargetModified :: Key -> Maybe Stamp -> IO Bool
-isTargetModified key currentStamp = do
-  cachedStamp <- getStamp key
-  return $ isJust currentStamp && cachedStamp /= currentStamp
+-- Was the target modified by the user since it was last built? This is told from the
+-- stamp stored for the target when it was built, and its stamp now.
+isTargetModified :: Maybe Stamp -> Maybe Stamp -> Bool
+isTargetModified cachedStamp currentStamp = isJust currentStamp && cachedStamp /= currentStamp
 
 -- Print warning for trying to build a source file:
 targetSourceWarning :: Target -> IO ExitCode
@@ -92,11 +89,11 @@ noDoFileError target = do putErrorStrLn $ "Error: No .do file found to build tar
 
 -- See if target is up to date. This handles passing the
 -- debug flag appropriately based on environment variable
-upToDate' :: Key -> TempKey -> Target -> IO Bool
-upToDate' key tempKey target = do
+upToDate' :: Maybe Stamp -> Key -> TempKey -> Target -> IO Bool
+upToDate' cachedStamp key tempKey target = do
   debugCheckFlag <- lookupEnv "REDO_CHECK"
   let debugCheck = fromMaybe "" debugCheckFlag
-  upToDate (not (null debugCheck)) key tempKey target
+  upToDate (not (null debugCheck)) cachedStamp key tempKey target
 
 -- Just run the do file for a 'redo' command:
 redo :: [Target] -> IO ExitCode
@@ -104,12 +101,11 @@ redo = buildTargets redo'
   where redo' target = do
           source <- isTargetSource key target
           currentStamp <- safeStampTarget target
-          modified <- isTargetModified key currentStamp
+          cachedStamp <- getStamp key
           if source then targetSourceWarning target
-          else if modified then targetModifiedWarning target
+          else if isTargetModified cachedStamp currentStamp then targetModifiedWarning target
           else maybe (noDoFileError target) (runDoFile key tempKey target currentStamp) =<< findDoFile target
-          where key = getKey target
-                tempKey = getTempKey target
+          where (key, tempKey) = getKeys target
 
 -- Only run the do file if the target is not up to date for 'redo-ifchange' command:
 redoIfChange :: [Target] -> IO ExitCode
@@ -124,14 +120,13 @@ redoIfChange = buildTargets redoIfChange'
                            return ExitSuccess
         (False, _) -> do
           currentStamp <- safeStampTarget target
-          modified <- isTargetModified key currentStamp
-          if modified then targetModifiedWarning target
+          cachedStamp <- getStamp key
+          if isTargetModified cachedStamp currentStamp then targetModifiedWarning target
           else do
             -- Try to run redo if out of date, if it fails, print an error message:
-            isUpToDate <- upToDate' key tempKey target
+            isUpToDate <- upToDate' cachedStamp key tempKey target
             unless' isUpToDate (maybe (missingDo key target) (runDoFile key tempKey target currentStamp) =<< findDoFile target)
-      where key = getKey target
-            tempKey = getTempKey target
+      where (key, tempKey) = getKeys target
     -- Custom unless which return ExitSuccess if the condition is met
     unless' condition action = if condition then return ExitSuccess else action
     -- If a do file is not found then return an error message, unless the file exists,
@@ -151,14 +146,13 @@ redoOutOfDate = buildTargets redoOutOfDate'
       if source then return ExitSuccess
       else do
         currentStamp <- safeStampTarget target
-        modified <- isTargetModified key currentStamp
-        if modified then targetModifiedWarning target
+        cachedStamp <- getStamp key
+        if isTargetModified cachedStamp currentStamp then targetModifiedWarning target
         else do
           -- Try to run redo if out of date, if it fails, print an error message:
-          isUpToDate <- upToDate' key tempKey target
+          isUpToDate <- upToDate' cachedStamp key tempKey target
           unless' isUpToDate (putStrBuffered (unTarget target) >> return ExitSuccess)
-      where key = getKey target
-            tempKey = getTempKey target
+      where (key, tempKey) = getKeys target
     -- Custom unless which return ExitSuccess if the condition is met
     unless' condition action = if condition then return ExitSuccess else action
 
@@ -206,7 +200,7 @@ redoDone target deps = do
         -- Canonicalize and store all dependencies
         parentRedoPath <- getCurrentDirectory
         canonicalizedDeps <- mapM (canonicalize parentRedoPath) deps
-        mapM_ (storeIfChangeDep key) canonicalizedDeps
+        storeIfChangeDeps key canonicalizedDeps
         -- For each dep that is a source file (not a redo target), initialize
         -- its source database so redo recognizes it as a known source.
         mapM_ initializeSourceIfNeeded canonicalizedDeps
