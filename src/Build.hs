@@ -297,7 +297,7 @@ buildTargets planFunc targets = do
                                         Run action -> runJob handle action
                                       -- A do file running on another process can create or remove
                                       -- do files at any time from here on.
-                                      when (isLeft processReturn) distrustDoFiles
+                                      when (isLeft processReturn) distrustChecks
                                       unlockFile lock
                                       return ((Target "", ""), processReturn)
 
@@ -440,8 +440,8 @@ runDoFile key tempKey target currentTimeStamp doFile = do
   (_, _, _, processHandle) <- createProcess $ (shell cmd) {env = Just newEnv, cwd = Just redoPath}
   -- If we're interrupted while waiting, terminate the child process group
   exit <- waitForProcess processHandle `onException` cleanupChild processHandle
-  -- The do file may have created or removed other do files:
-  forgetDoFiles
+  -- Nothing that was found out about targets before the do file ran can be trusted now:
+  forgetChecks
   case exit of
     ExitSuccess -> do exitCode <- moveTempFiles tmp3 tmpStdout targetIsDirectory
                       -- If the target exists, then store the target stamp
