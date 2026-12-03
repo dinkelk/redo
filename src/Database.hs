@@ -8,7 +8,7 @@ module Database (clearRedoTempDirectory, initializeTargetDatabase, hasAlwaysDep,
                  getStdoutFile, getTempFile, markBuilt, isBuilt, markErrored, isErrored,
                  redoReset) where
 
-import Control.Exception (catch, SomeException(..), IOException)
+import Control.Exception (catch, bracket, SomeException(..), IOException)
 import Control.Monad (when, unless)
 import qualified Data.ByteString.Char8 as BS
 import Crypto.Hash (hashWith, MD5(..), Digest)
@@ -16,14 +16,15 @@ import qualified Data.ByteArray
 import Data.Hex (hex)
 import Data.Bool (bool)
 import System.Directory (getAppUserDataDirectory, getTemporaryDirectory, doesDirectoryExist, listDirectory)
-import System.FileLock (SharedExclusive(..), withFileLock)
-import System.FilePath ((</>))
+import System.FileLock (SharedExclusive(..), lockFile, unlockFile)
+import System.FilePath ((</>), takeDirectory)
 import System.Exit (exitFailure)
 import System.Environment (getEnv, setEnv, lookupEnv)
 import System.Posix.User (getEffectiveUserID)
 import System.Random (randomRIO)
 import System.Process (callProcess)
 import System.IO (hFlush, stdout)
+import System.IO.Unsafe (unsafePerformIO)
 
 import DatabaseEntry
 import PrettyPrint
@@ -39,9 +40,16 @@ newtype TempKey = TempKey { tempKeyToFilePath :: FilePath } deriving stock (Show
 ---------------------------------------------------------------------
 -- Root database directory getters:
 ---------------------------------------------------------------------
+-- None of these directories change while redo runs, and they are needed for every
+-- database access, so each one is worked out only once.
+--
 -- Directory for storing and fetching data on dependencies of redo targets.
 redoMetaDirectory :: IO FilePath
-redoMetaDirectory = getAppUserDataDirectory "redo"
+redoMetaDirectory = return theMetaDirectory
+
+{-# NOINLINE theMetaDirectory #-}
+theMetaDirectory :: FilePath
+theMetaDirectory = unsafePerformIO $ getAppUserDataDirectory "redo"
 
 getUsername :: IO String
 getUsername = do
@@ -58,65 +66,84 @@ getUsername = do
           show <$> getEffectiveUserID
 
 -- Directory for storing temporary data:
+-- Note: this must not be used before the session has been initialized.
 redoTempDirectory :: IO FilePath
-redoTempDirectory = do base <- getTemporaryDirectory
-                       session <- getEnv "REDO_SESSION"
-                       user <- getUsername
-                       return $ base </> "redo-" ++ user </> session
+redoTempDirectory = return theTempDirectory
+
+{-# NOINLINE theTempDirectory #-}
+theTempDirectory :: FilePath
+theTempDirectory = unsafePerformIO $ do
+  base <- getTemporaryDirectory
+  session <- getEnv "REDO_SESSION"
+  user <- getUsername
+  return $ base </> "redo-" ++ user </> session
 
 -- Directory for storing dependency database entries for redo targets and sources
 redoDatabaseDirectory :: IO FilePath
-redoDatabaseDirectory = do
-  root <- redoMetaDirectory
-  return $ root </> "database"
+redoDatabaseDirectory = return theDatabaseDirectory
+
+{-# NOINLINE theDatabaseDirectory #-}
+theDatabaseDirectory :: FilePath
+theDatabaseDirectory = theMetaDirectory </> "database"
 
 -- Directory for storing stamps of redo targets and sources. We need this to
 -- persist failed builds, which is why it is not integrated into the database
 -- directory. The database directory is reset at the beginning of a rebuild
 -- for a target.
 redoStampDirectory :: IO FilePath
-redoStampDirectory = do
-  root <- redoMetaDirectory
-  return $ root </> "stamps"
+redoStampDirectory = return theStampDirectory
+
+{-# NOINLINE theStampDirectory #-}
+theStampDirectory :: FilePath
+theStampDirectory = theMetaDirectory </> "stamps"
 
 -- Directory for storing single redo session cached information. This speeds up
 -- the upToDate function
 redoCacheDirectory :: IO FilePath
-redoCacheDirectory = do
-  root <- redoTempDirectory
-  return $ root </> "cache"
+redoCacheDirectory = return theCacheDirectory
+
+{-# NOINLINE theCacheDirectory #-}
+theCacheDirectory :: FilePath
+theCacheDirectory = theTempDirectory </> "cache"
+
+-- The directory holding all lock files:
+lockFileDirectory :: FilePath -> IO FilePath
+lockFileDirectory name = do
+  user <- getUsername
+  base <- getTemporaryDirectory
+  return $ base </> "redo-" ++ user ++ "-locks" </> name
 
 -- Directory for storing target file locks to synchronize parallel builds of targets.
 -- Uses a global directory so locks work across separate redo sessions.
 redoTargetLockFileDirectory :: IO FilePath
-redoTargetLockFileDirectory = do
-  user <- getUsername
-  base <- getTemporaryDirectory
-  let dir = base </> "redo-" ++ user ++ "-locks" </> "targets"
+redoTargetLockFileDirectory = return theTargetLockFileDirectory
+
+{-# NOINLINE theTargetLockFileDirectory #-}
+theTargetLockFileDirectory :: FilePath
+theTargetLockFileDirectory = unsafePerformIO $ do
+  dir <- lockFileDirectory "targets"
   safeCreateDirectoryRecursive dir
   return dir
 
 -- Directory for storing database file locks to synchronize parallel database access.
 -- Uses a global directory so locks work across separate redo sessions.
 redoDatabaseLockFileDirectory :: IO FilePath
-redoDatabaseLockFileDirectory = do
-  user <- getUsername
-  base <- getTemporaryDirectory
-  let dir = base </> "redo-" ++ user ++ "-locks" </> "db"
+redoDatabaseLockFileDirectory = return theDatabaseLockFileDirectory
+
+{-# NOINLINE theDatabaseLockFileDirectory #-}
+theDatabaseLockFileDirectory :: FilePath
+theDatabaseLockFileDirectory = unsafePerformIO $ do
+  dir <- lockFileDirectory "db"
   safeCreateDirectoryRecursive dir
   return dir
 
 -- Directory for storing temporary target files to automically building redo files
 redoTempTargetDirectory :: IO FilePath
-redoTempTargetDirectory = do
-  root <- redoTempDirectory
-  return $ root </> "temp"
+redoTempTargetDirectory = return $ theTempDirectory </> "temp"
 
 -- Directory for storing temporary target files to automically building redo files
 redoStdoutTargetDirectory :: IO FilePath
-redoStdoutTargetDirectory = do
-  root <- redoTempDirectory
-  return $ root </> "stdout"
+redoStdoutTargetDirectory = return $ theTempDirectory </> "stdout"
 
 ---------------------------------------------------------------------
 -- Functions for getting database directories for a target:
@@ -311,14 +338,24 @@ markSource' key = createEntry =<< getSourceEntry key
 withDatabaseLock :: Key -> IO a -> IO a
 withDatabaseLock key action = do
   dbLockFile <- getDatabaseLockFile key
-  withFileLock dbLockFile Exclusive f
-  where f _ = action
+  bracket (lock dbLockFile) unlockFile (const action)
+  where
+    -- The directory for lock files is only created once, so if it has been removed
+    -- since then, put it back and try again.
+    lock file = catch (lockFile file Exclusive) (\(_ :: IOException) -> do
+      safeCreateDirectoryRecursive $ takeDirectory file
+      lockFile file Exclusive)
 
 withDatabaseLock' :: TempKey -> IO a -> IO a
 withDatabaseLock' tempKey action = do
   dbLockFile <- getDatabaseLockFile' tempKey
-  withFileLock dbLockFile Exclusive f
-  where f _ = action
+  bracket (lock dbLockFile) unlockFile (const action)
+  where
+    -- The directory for lock files is only created once, so if it has been removed
+    -- since then, put it back and try again.
+    lock file = catch (lockFile file Exclusive) (\(_ :: IOException) -> do
+      safeCreateDirectoryRecursive $ takeDirectory file
+      lockFile file Exclusive)
 
 ---------------------------------------------------------------------
 -- Public functions getting keys for targets:
