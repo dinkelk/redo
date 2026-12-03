@@ -264,11 +264,6 @@ getDatabaseLockFile key = do
   return $ lockFileDir ++ "l"
   where tempKey = keyToTempKey key
 
-getDatabaseLockFile' :: TempKey -> IO FilePath
-getDatabaseLockFile' tempKey = do
-  lockFileDir <- getDatabaseLockFileBase tempKey
-  return $ lockFileDir ++ "l"
-
 -- Get temporary target file for a particular target:
 getTempFile :: Target -> IO FilePath
 getTempFile target = do
@@ -338,17 +333,6 @@ markSource' key = createEntry =<< getSourceEntry key
 withDatabaseLock :: Key -> IO a -> IO a
 withDatabaseLock key action = do
   dbLockFile <- getDatabaseLockFile key
-  bracket (lock dbLockFile) unlockFile (const action)
-  where
-    -- The directory for lock files is only created once, so if it has been removed
-    -- since then, put it back and try again.
-    lock file = catch (lockFile file Exclusive) (\(_ :: IOException) -> do
-      safeCreateDirectoryRecursive $ takeDirectory file
-      lockFile file Exclusive)
-
-withDatabaseLock' :: TempKey -> IO a -> IO a
-withDatabaseLock' tempKey action = do
-  dbLockFile <- getDatabaseLockFile' tempKey
   bracket (lock dbLockFile) unlockFile (const action)
   where
     -- The directory for lock files is only created once, so if it has been removed
@@ -492,20 +476,20 @@ isErrored :: Key -> IO Bool
 isErrored key = withDatabaseLock key func
   where func = doesEntryExist =<< getErroredEntry key
 
--- Has the target been marked clean in the cache?:
+-- The marks in the cache are each an empty entry that is only ever created, so
+-- reading or writing one needs no lock.
+--
+-- Has the target been marked built in the cache?:
 isBuilt :: TempKey -> IO Bool
-isBuilt key = withDatabaseLock' key func
-  where func = doesEntryExist =<< getBuiltEntry key
+isBuilt key = doesEntryExist =<< getBuiltEntry key
 
 -- Has the target been marked clean in the cache?:
 isClean :: TempKey -> IO Bool
-isClean key = withDatabaseLock' key func
-  where func = doesEntryExist =<< getCleanEntry key
+isClean key = doesEntryExist =<< getCleanEntry key
 
 -- Has the target been marked dirty in the cache?:
 isDirty :: TempKey -> IO Bool
-isDirty key = withDatabaseLock' key func
-  where func = doesEntryExist =<< getDirtyEntry key
+isDirty key = doesEntryExist =<< getDirtyEntry key
 
 -- Retrieve the cached do file path stored in the database:
 getDoFile :: Key -> IO (Maybe DoFile)
@@ -567,18 +551,15 @@ markErrored key = withDatabaseLock key func
 
 -- Mark a target as built in the cache:
 markBuilt :: TempKey -> IO ()
-markBuilt key = withDatabaseLock' key func
-  where func = createEntry =<< getBuiltEntry key
+markBuilt key = createEntry =<< getBuiltEntry key
 
 -- Mark a target as clean in the cache:
 markClean :: TempKey -> IO ()
-markClean key = withDatabaseLock' key func
-  where func = createEntry =<< getCleanEntry key
+markClean key = createEntry =<< getCleanEntry key
 
 -- Mark a target as dirty in the cache:
 markDirty :: TempKey -> IO ()
-markDirty key = withDatabaseLock' key func
-  where func = createEntry =<< getDirtyEntry key
+markDirty key = createEntry =<< getDirtyEntry key
 
 -- Store a stamp for the target in the database:
 storeStamp :: Key -> Stamp -> IO ()
