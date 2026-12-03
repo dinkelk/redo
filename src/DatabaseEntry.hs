@@ -1,8 +1,12 @@
-{-# LANGUAGE DerivingStrategies #-}
-module DatabaseEntry(Entry(..), doesEntryExist, removeEntry, createEntry, writeEntry, appendEntry, readEntry1, readEntry) where
+{-# LANGUAGE DerivingStrategies, ScopedTypeVariables #-}
+module DatabaseEntry(Entry(..), doesEntryExist, removeEntry, createEntry, writeEntry, appendEntry, readEntry1, readEntry,
+                     createDirectoryEntry) where
 
-import System.Directory (listDirectory, doesDirectoryExist)
-import System.FilePath ((</>))
+import Control.Exception (catch, SomeException(..))
+import System.Directory (listDirectory)
+import System.FilePath ((</>), takeDirectory)
+import System.Posix.Files (fileExist, stdFileMode)
+import System.Posix.IO (openFd, closeFd, OpenMode(..), OpenFileFlags(..), defaultFileFlags)
 
 import FilePathUtil
 
@@ -18,14 +22,34 @@ newtype Entry = Entry { entryToFilePath :: FilePath } deriving stock (Eq, Show) 
 -- Existance functions:
 ---------------------------------------------------------------------
 doesEntryExist :: Entry -> IO Bool
-doesEntryExist entry = doesDirectoryExist $ entryToFilePath entry
+doesEntryExist entry = fileExist $ entryToFilePath entry
 
 ---------------------------------------------------------------------
 -- Functions writing meta files:
 ---------------------------------------------------------------------
+-- An entry with no values, and each value of an entry, is an empty file. Only an entry
+-- that holds values is a directory. Files are used wherever possible because they are much
+-- cheaper to create than directories. Nothing here depends on which of the two a name is,
+-- so values that were written as directories are still read correctly.
+--
+-- Create an empty file, without complaining if it already exists as a file or a directory.
+-- If the directory it belongs in is missing, that is created too.
+createFile :: FilePath -> IO ()
+createFile file = catch create (\(_ :: SomeException) -> catch (safeCreateDirectoryRecursive (takeDirectory file) >> create)
+                                                               (\(_ :: SomeException) -> return ()))
+  where create = closeFd =<< openFd file WriteOnly defaultFileFlags { creat = Just stdFileMode }
+
 -- Creation of an empty database entry:
 createEntry :: Entry -> IO ()
-createEntry entry = safeCreateDirectoryRecursive (entryToFilePath entry)
+createEntry entry = createFile (entryToFilePath entry)
+
+-- Creation of an empty database entry which is a directory, so that it has its own timestamp
+-- that does not change when it is read:
+createDirectoryEntry :: Entry -> IO ()
+createDirectoryEntry entry = do
+  safeRemoveDirectoryRecursive entry'
+  safeCreateDirectoryRecursive entry'
+  where entry' = entryToFilePath entry
 
 -- Removal of an database entry:
 removeEntry :: Entry -> IO ()
@@ -35,16 +59,12 @@ removeEntry entry = safeRemoveDirectoryRecursive (entryToFilePath entry)
 writeEntry :: Entry -> String -> IO ()
 writeEntry entry contents = do
   safeRemoveDirectoryRecursive entry'
-  safeCreateDirectoryRecursive dir
+  createFile (entry' </> contents)
   where entry' = entryToFilePath entry
-        dir = entry' </> contents
 
 -- Write a new value to the entry:
 appendEntry :: Entry -> String -> IO ()
-appendEntry entry contents =
-  safeCreateDirectoryRecursive dir
-  where entry' = entryToFilePath entry
-        dir = entry' </> contents
+appendEntry entry contents = createFile (entryToFilePath entry </> contents)
 
 -- Read the first value of the entry
 readEntry1 :: Entry -> IO String
