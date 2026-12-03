@@ -15,6 +15,9 @@ import Crypto.Hash (hashWith, MD5(..), Digest)
 import qualified Data.ByteArray
 import Data.Hex (hex)
 import Data.Bool (bool)
+import Data.Char (isDigit, ord)
+import Data.List (foldl')
+import Data.Ratio ((%))
 import System.Directory (getAppUserDataDirectory, getTemporaryDirectory, doesDirectoryExist, listDirectory)
 import System.FileLock (SharedExclusive(..), lockFile, unlockFile)
 import System.FilePath ((</>), takeDirectory)
@@ -444,8 +447,19 @@ getStamp' :: Key -> IO (Maybe Stamp)
 getStamp' key = catch ( do
                   stampDir <- getStampEntry key
                   contents <- readEntry1 stampDir
-                  return $ Just $ Stamp $ fromRational (read contents :: Rational))
+                  return $ Just $ Stamp $ fromRational $ readRatio contents)
                 (\(_ :: SomeException) -> return Nothing)
+
+-- Read a rational number as written by show. Stamps are almost always of the form
+-- "digits % digits", which is read directly because the general read is slow.
+readRatio :: String -> Rational
+readRatio string = case break (== ' ') string of
+  (numerator, ' ':'%':' ':denominator) | isNumber numerator && isNumber denominator && toInteger' denominator /= 0
+    -> toInteger' numerator % toInteger' denominator
+  _ -> read string
+  where isNumber digits = not (null digits) && all isDigit digits
+        toInteger' :: String -> Integer
+        toInteger' = foldl' (\total digit -> total * 10 + fromIntegral (ord digit - ord '0')) 0
 
 -- Get the stored if create dependencies for a target:
 getIfCreateDeps :: Key -> IO [Target]
