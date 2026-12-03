@@ -1,7 +1,7 @@
 
-module UpToDate (upToDate) where
+module UpToDate (upToDate, forgetChecks, distrustChecks) where
 
-import Data.IORef (IORef, newIORef, readIORef, modifyIORef')
+import Data.IORef (IORef, newIORef, readIORef, writeIORef, modifyIORef')
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isNothing)
 import System.FilePath (takeExtension)
@@ -36,29 +36,43 @@ upToDate' :: Int -> Bool -> Maybe Stamp -> Target -> IO Bool
 upToDate' level doDebug topLevelStamp target = upToDate'' level doDebug topLevelStamp key tempKey target
   where (key, tempKey) = getKeys target
 
--- What this process has already found out about a target. A clean target carries the path
--- that stands for it on disk, which is the target or its phony target.
-data Verdict = Clean Target | Dirty
+-- What this process has already found out about a target. A clean target carries the
+-- stamp of the path that stands for it on disk, which is the target or its phony target.
+data Verdict = Clean (Maybe Stamp) | Dirty
 
 -- The verdicts reached so far by this process. The same dependency is usually reached through
--- many targets, and this saves going back to the database for it every time.
+-- many targets, and this saves going back to the database and the file system for it every
+-- time. A verdict can only be trusted while nothing is being built, so they are forgotten
+-- whenever this process runs a do file. Nothing if verdicts are not being remembered.
 {-# NOINLINE verdicts #-}
-verdicts :: IORef (Map.Map FilePath Verdict)
-verdicts = unsafePerformIO $ newIORef Map.empty
+verdicts :: IORef (Maybe (Map.Map FilePath Verdict))
+verdicts = unsafePerformIO $ newIORef $ Just Map.empty
+
+-- Forget everything remembered about targets and do files. A do file that has just run may
+-- have changed any of it.
+forgetChecks :: IO ()
+forgetChecks = do
+  modifyIORef' verdicts (fmap $ const Map.empty)
+  forgetDoFiles
+
+-- Stop remembering anything about targets and do files. Do files running in other processes
+-- started by this one may change any of it at any moment.
+distrustChecks :: IO ()
+distrustChecks = do
+  writeIORef verdicts Nothing
+  distrustDoFiles
 
 -- Up to date function when the level and target keys are already known:
 upToDate'' :: Int -> Bool -> Maybe Stamp -> Key -> TempKey -> Target -> IO Bool
 upToDate'' level doDebug topLevelStamp key tempKey target = do
   return () `debug'` "=checking"
-  verdict <- Map.lookup (tempKeyToFilePath tempKey) <$> readIORef verdicts
+  verdict <- (Map.lookup (tempKeyToFilePath tempKey) =<<) <$> readIORef verdicts
   case verdict of
-    -- This process has checked the target before. Its verdict stands, but the target may have
-    -- been built since, and whether it was modified depends on the top level target.
-    Just Dirty -> unlessBuilt (return False `debug'` "-dirty")
-    Just (Clean existingTarget) -> unlessBuilt $ do
-      targetStamp <- safeStampTarget existingTarget
-      if isNothing targetStamp then return False `debug'` "-not built"
-      else if targetStamp > topLevelStamp then return False `debug'` "-modified"
+    -- This process has checked the target before, and has not built anything since. Only
+    -- whether the target was modified depends on the top level target.
+    Just Dirty -> return False `debug'` "-dirty"
+    Just (Clean targetStamp) ->
+      if targetStamp > topLevelStamp then return False `debug'` "-modified"
       else return True `debug'` "+clean"
     Nothing -> do
       record <- getTargetRecord key
@@ -70,7 +84,7 @@ upToDate'' level doDebug topLevelStamp key tempKey target = do
           -- If the target was built in error last time, then it is not up to date.
           | recordErrored record' -> return False `debug'` "-errored"
           | otherwise -> do
-              (existingTarget, targetStamp) <- stampBuiltTarget record'
+              targetStamp <- stampBuiltTarget record'
               -- If neither a target or a phony target exists, then the target is obviously not up to date
               if isNothing targetStamp then return False `debug'` "-not built"
               else unlessBuilt $ do
@@ -88,7 +102,7 @@ upToDate'' level doDebug topLevelStamp key tempKey target = do
                 else do
                   clean <- isClean tempKey
                   -- If we have already checked off this target as clean, there is no need to check again
-                  if clean then remember (Clean existingTarget) >> return True `debug'` "+clean"
+                  if clean then remember (Clean targetStamp) >> return True `debug'` "+clean"
                   else do
                     -- Perform additional checks that can be done after checking the timestamp.
                     -- These checks no longer depend on the top level target, they only depend
@@ -96,14 +110,14 @@ upToDate'' level doDebug topLevelStamp key tempKey target = do
                     -- them again, thus based on the return from upToDate''' we cache whether
                     -- the target is marked "dirty" or "clean"
                     ret <- upToDate''' level doDebug targetStamp target key record'
-                    if ret then markClean tempKey >> remember (Clean existingTarget) >> return True
+                    if ret then markClean tempKey >> remember (Clean targetStamp) >> return True
                     else markDirty tempKey >> remember Dirty >> return False
   where
     -- Convenient debug function:
     debug' status string = if doDebug then debugUpToDate level target status string else status
     -- Remember the verdict for this target for the rest of this process:
     remember :: Verdict -> IO ()
-    remember verdict' = modifyIORef' verdicts $ Map.insert (tempKeyToFilePath tempKey) verdict'
+    remember verdict' = modifyIORef' verdicts $ fmap $ Map.insert (tempKeyToFilePath tempKey) verdict'
     -- If we have built this target already this session, and the level of recursion is 0 we
     -- know we are trying to rebuild this target but it has already built so it is up to date.
     -- If the level of recursion is greater than zero we know that this target is a newly
@@ -116,13 +130,12 @@ upToDate'' level doDebug topLevelStamp key tempKey target = do
                                   else return False `debug'` "-newly built"
       else notBuilt
     -- Stamp the target if it exists, otherwise its phony target if that exists:
-    stampBuiltTarget :: TargetRecord -> IO (Target, Maybe Stamp)
+    stampBuiltTarget :: TargetRecord -> IO (Maybe Stamp)
     stampBuiltTarget record = do
       targetStamp <- safeStampTarget target
       case (targetStamp, recordPhony record) of
-        (Nothing, Just phonyTarget) -> do phonyStamp <- safeStampTarget phonyTarget
-                                          return (phonyTarget, phonyStamp)
-        _ -> return (target, targetStamp)
+        (Nothing, Just phonyTarget) -> safeStampTarget phonyTarget
+        _ -> return targetStamp
 
 -- A continuation of UpToDate''. This function checks if the target is a source
 -- file or if a new do file was found or removed. Finally it checks to see if the
