@@ -5,7 +5,8 @@ module Database (clearRedoTempDirectory, initializeTargetDatabase, storePhonyTar
                  isDirty, initializeSourceDatabase, isClean, getDoFile, getStamp, getKey, getTempKey, getKeys,
                  TempKey(..), Key(..), initializeSession, getTargetLockFile, getJobServerPipe,
                  getStdoutFile, getTempFile, markBuilt, isBuilt, markErrored, redoReset,
-                 TargetRecord(..), getTargetRecord, getTargetDependencies) where
+                 TargetRecord(..), getTargetRecord, getTargetDependencies,
+                 StoredTarget, storedTarget, unstoredTarget) where
 
 import Control.Exception (catch, bracket, SomeException(..), IOException)
 import Control.Monad (when, unless)
@@ -487,13 +488,24 @@ getTargetRecord key = withDatabaseLock key func
           recordPhony = if "p" `elem` entries then Just (Target $ dbDir </> "p") else Nothing,
           recordIfCreate = "c" `elem` entries }
 
+-- A target named the way a dependency on it is stored in the database. Dependencies are
+-- read in this form, and turning one back into a target takes some work, so they are
+-- left this way until the target itself is needed.
+newtype StoredTarget = StoredTarget BS.ByteString deriving stock (Eq, Ord)
+
+storedTarget :: Target -> IO StoredTarget
+storedTarget target = StoredTarget <$> encodeFilePath (escapeFilePath $ unTarget target)
+
+unstoredTarget :: StoredTarget -> IO Target
+unstoredTarget (StoredTarget name) = Target . unescapeFilePath <$> decodeFilePath name
+
 -- Get the do file a target was last built with, its ifcreate dependencies, and its
 -- ifchange dependencies, all at once:
-getTargetDependencies :: Key -> TargetRecord -> IO (Maybe DoFile, [Target], [Target])
+getTargetDependencies :: Key -> TargetRecord -> IO (Maybe DoFile, [Target], [StoredTarget])
 getTargetDependencies key record = withDatabaseLock key func
   where func = do doFile <- (listToDoFile <$> (readEntry =<< getDoFileEntry key)) `orElse` Nothing
                   ifCreateDeps <- if recordIfCreate record then readTargets =<< getIfCreateEntry key else return []
-                  ifChangeDeps <- readTargets =<< getIfChangeEntry key
+                  ifChangeDeps <- (map StoredTarget <$> (readRawEntry =<< getIfChangeEntry key)) `orElse` []
                   return (doFile, ifCreateDeps, ifChangeDeps)
         listToDoFile [] = Nothing
         listToDoFile (doFile:_) = Just $ DoFile $ unescapeFilePath doFile
